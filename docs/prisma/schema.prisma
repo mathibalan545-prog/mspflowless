@@ -1,0 +1,436 @@
+// MSPFlow MVP Reference Prisma Schema (OpenCode Main Repository Alignment)
+// Note: AI Studio Cloud SQL runtime uses Drizzle ORM (src/db/schema.ts) + PostgreSQL constraints.
+// Apply docs/prisma/0001_constraints.sql after Prisma migrations to enforce partial indexes,
+// case-insensitive uniqueness, CHECK invariants, and append-only audit/history triggers.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum TenantStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+enum UserRole {
+  MSP_OWNER
+  MANAGER
+  TECHNICIAN
+  CLIENT_ADMIN
+  CLIENT_REQUESTER
+}
+
+enum UserStatus {
+  ACTIVE
+  INACTIVE
+}
+
+enum ClientStatus {
+  ACTIVE
+  INACTIVE
+}
+
+enum TicketStatus {
+  NEW
+  OPEN
+  IN_PROGRESS
+  PENDING_CLIENT
+  PENDING_THIRD_PARTY
+  RESOLVED
+  CLOSED
+}
+
+enum TicketPriority {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum TicketCategory {
+  HARDWARE
+  SOFTWARE
+  NETWORK
+  EMAIL
+  ACCESS
+  OTHER
+}
+
+enum CommentVisibility {
+  PUBLIC
+  INTERNAL
+}
+
+enum TimeEntryApprovalStatus {
+  AUTO_APPROVED
+}
+
+enum ContractStatus {
+  DRAFT
+  ACTIVE
+  EXPIRED
+  INACTIVE
+}
+
+enum ContractPeriodType {
+  MONTHLY
+}
+
+enum AssetStatus {
+  ACTIVE
+  MAINTENANCE
+  RETIRED
+}
+
+enum NotificationType {
+  TICKET_ASSIGNED
+  TICKET_STATUS_CHANGED
+  CONTRACT_THRESHOLD_REACHED
+  SLA_AT_RISK
+  SLA_BREACHED
+}
+
+model Session {
+  sid    String   @id @db.VarChar(128)
+  sess   Json
+  expire DateTime @db.Timestamptz(6)
+
+  @@index([expire], map: "idx_sessions_expire")
+  @@map("sessions")
+}
+
+model Tenant {
+  id             String       @id @default(uuid()) @db.Uuid
+  name           String       @db.VarChar(150)
+  slug           String       @unique @db.VarChar(80)
+  ticketPrefix   String       @default("TKT") @map("ticket_prefix") @db.VarChar(10)
+  ticketSequence Int          @default(0) @map("ticket_sequence")
+  timezone       String       @default("UTC") @db.VarChar(64)
+  status         TenantStatus @default(ACTIVE)
+  createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime     @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  clients          Client[]
+  users            User[]
+  clientContacts   ClientContact[]
+  serviceContracts ServiceContract[]
+  tickets          Ticket[]
+  ticketComments   TicketComment[]
+  ticketHistory    TicketHistory[]
+  timeEntries      TimeEntry[]
+  slaPolicies      SlaPolicy[]
+  assets           Asset[]
+  notifications    Notification[]
+  auditLogs        AuditLog[]
+
+  @@map("tenants")
+}
+
+model Client {
+  id           String       @id @default(uuid()) @db.Uuid
+  tenantId     String       @map("tenant_id") @db.Uuid
+  name         String       @db.VarChar(150)
+  contactEmail String?      @map("contact_email") @db.VarChar(255)
+  contactPhone String?      @map("contact_phone") @db.VarChar(40)
+  address      String?
+  internalNote String?      @map("internal_note")
+  status       ClientStatus @default(ACTIVE)
+  createdAt    DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime     @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant           Tenant            @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  users            User[]
+  contacts         ClientContact[]
+  serviceContracts ServiceContract[]
+  tickets          Ticket[]
+  timeEntries      TimeEntry[]
+  assets           Asset[]
+
+  @@unique([id, tenantId], map: "uq_clients_id_tenant")
+  @@unique([tenantId, name], map: "uq_clients_tenant_name")
+  @@index([tenantId, status], map: "idx_clients_tenant_status")
+  @@map("clients")
+}
+
+model User {
+  id             String     @id @default(uuid()) @db.Uuid
+  tenantId       String     @map("tenant_id") @db.Uuid
+  clientId       String?    @map("client_id") @db.Uuid
+  firebaseUid    String?    @unique @map("firebase_uid") @db.VarChar(128)
+  name           String     @db.VarChar(120)
+  email          String     @db.VarChar(255)
+  passwordHash   String     @map("password_hash") @db.VarChar(255)
+  role           UserRole
+  status         UserStatus @default(ACTIVE)
+  sessionVersion Int        @default(1) @map("session_version")
+  lastLoginAt    DateTime?  @map("last_login_at") @db.Timestamptz(6)
+  createdAt      DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime   @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant           Tenant          @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  client           Client?         @relation(fields: [clientId, tenantId], references: [id, tenantId], onDelete: Restrict, map: "fk_users_client_tenant")
+  createdTickets   Ticket[]        @relation("TicketCreatedBy")
+  requestedTickets Ticket[]        @relation("TicketRequesterUser")
+  assignedTickets  Ticket[]        @relation("TicketAssignee")
+  ticketComments   TicketComment[]
+  ticketHistory    TicketHistory[]
+  timeEntries      TimeEntry[]
+  notifications    Notification[]
+  auditLogs        AuditLog[]
+
+  @@unique([id, tenantId], map: "uq_users_id_tenant")
+  @@unique([tenantId, email], map: "uq_users_tenant_email")
+  @@index([tenantId, role, status], map: "idx_users_tenant_role_status")
+  @@index([tenantId, clientId], map: "idx_users_tenant_client")
+  @@map("users")
+}
+
+model ClientContact {
+  id        String   @id @default(uuid()) @db.Uuid
+  tenantId  String   @map("tenant_id") @db.Uuid
+  clientId  String   @map("client_id") @db.Uuid
+  name      String   @db.VarChar(120)
+  email     String?  @db.VarChar(255)
+  phone     String?  @db.VarChar(40)
+  jobTitle  String?  @map("job_title") @db.VarChar(100)
+  isPrimary Boolean  @default(false) @map("is_primary")
+  isActive  Boolean  @default(true) @map("is_active")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant  Tenant   @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  client  Client   @relation(fields: [clientId, tenantId], references: [id, tenantId], onDelete: Restrict, map: "fk_client_contacts_client_tenant")
+  tickets Ticket[]
+
+  @@unique([id, tenantId], map: "uq_client_contacts_id_tenant")
+  @@unique([id, tenantId, clientId], map: "uq_client_contacts_id_tenant_client")
+  @@index([tenantId, clientId, isActive], map: "idx_client_contacts_tenant_client_active")
+  @@map("client_contacts")
+}
+
+model ServiceContract {
+  id                      String             @id @default(uuid()) @db.Uuid
+  tenantId                String             @map("tenant_id") @db.Uuid
+  clientId                String             @map("client_id") @db.Uuid
+  name                    String             @db.VarChar(150)
+  status                  ContractStatus     @default(ACTIVE)
+  periodType              ContractPeriodType @default(MONTHLY) @map("period_type")
+  includedMinutes         Int                @map("included_minutes")
+  warningThresholdPercent Int                @default(80) @map("warning_threshold_percent")
+  startDate               DateTime           @map("start_date") @db.Date
+  endDate                 DateTime?          @map("end_date") @db.Date
+  notes                   String?
+  createdAt               DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt               DateTime           @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant      Tenant      @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  client      Client      @relation(fields: [clientId, tenantId], references: [id, tenantId], onDelete: Restrict, map: "fk_service_contracts_client_tenant")
+  tickets     Ticket[]
+  timeEntries TimeEntry[]
+
+  @@unique([id, tenantId], map: "uq_service_contracts_id_tenant")
+  @@unique([id, tenantId, clientId], map: "uq_service_contracts_id_tenant_client")
+  @@index([tenantId, clientId, status], map: "idx_service_contracts_tenant_client_status")
+  @@index([tenantId, startDate, endDate], map: "idx_service_contracts_tenant_dates")
+  @@map("service_contracts")
+}
+
+model Ticket {
+  id                   String         @id @default(uuid()) @db.Uuid
+  tenantId             String         @map("tenant_id") @db.Uuid
+  clientId             String         @map("client_id") @db.Uuid
+  createdById          String         @map("created_by_id") @db.Uuid
+  requesterUserId      String?        @map("requester_user_id") @db.Uuid
+  requesterContactId   String?        @map("requester_contact_id") @db.Uuid
+  assigneeId           String?        @map("assignee_id") @db.Uuid
+  contractId           String?        @map("contract_id") @db.Uuid
+  reference            String         @db.VarChar(32)
+  subject              String         @db.VarChar(200)
+  description          String
+  category             TicketCategory @default(OTHER)
+  priority             TicketPriority @default(MEDIUM)
+  status               TicketStatus   @default(NEW)
+  resolutionSummary    String?        @map("resolution_summary")
+  slaResponseMinutes   Int?           @map("sla_response_minutes")
+  slaResolutionMinutes Int?           @map("sla_resolution_minutes")
+  slaAtRiskPercent     Int            @default(80) @map("sla_at_risk_percent")
+  responseDueAt        DateTime?      @map("response_due_at") @db.Timestamptz(6)
+  resolutionDueAt      DateTime?      @map("resolution_due_at") @db.Timestamptz(6)
+  firstRespondedAt     DateTime?      @map("first_responded_at") @db.Timestamptz(6)
+  resolvedAt           DateTime?      @map("resolved_at") @db.Timestamptz(6)
+  closedAt             DateTime?      @map("closed_at") @db.Timestamptz(6)
+  createdAt            DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt            DateTime       @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant           Tenant           @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  client           Client           @relation(fields: [clientId, tenantId], references: [id, tenantId], onDelete: Restrict, map: "fk_tickets_client_tenant")
+  createdBy        User             @relation("TicketCreatedBy", fields: [createdById, tenantId], references: [id, tenantId], onDelete: Restrict, map: "fk_tickets_created_by_tenant")
+  requesterUser    User?            @relation("TicketRequesterUser", fields: [requesterUserId, tenantId], references: [id, tenantId], onDelete: Restrict, map: "fk_tickets_requester_user_tenant")
+  requesterContact ClientContact?   @relation(fields: [requesterContactId, tenantId, clientId], references: [id, tenantId, clientId], onDelete: Restrict, map: "fk_tickets_requester_contact_tenant_client")
+  assignee         User?            @relation("TicketAssignee", fields: [assigneeId, tenantId], references: [id, tenantId], onDelete: Restrict, map: "fk_tickets_assignee_tenant")
+  contract         ServiceContract? @relation(fields: [contractId, tenantId, clientId], references: [id, tenantId, clientId], onDelete: Restrict, map: "fk_tickets_contract_tenant_client")
+  comments         TicketComment[]
+  history          TicketHistory[]
+  timeEntries      TimeEntry[]
+
+  @@unique([id, tenantId], map: "uq_tickets_id_tenant")
+  @@unique([id, tenantId, clientId], map: "uq_tickets_id_tenant_client")
+  @@unique([tenantId, reference], map: "uq_tickets_tenant_reference")
+  @@index([tenantId, status, createdAt], map: "idx_tickets_tenant_status_created")
+  @@index([tenantId, priority, status], map: "idx_tickets_tenant_priority_status")
+  @@index([tenantId, clientId, createdAt], map: "idx_tickets_tenant_client_created")
+  @@index([tenantId, assigneeId, status], map: "idx_tickets_tenant_assignee_status")
+  @@index([tenantId, requesterUserId], map: "idx_tickets_tenant_requester_user")
+  @@index([tenantId, resolutionDueAt], map: "idx_tickets_tenant_res_due")
+  @@map("tickets")
+}
+
+model TicketComment {
+  id         String            @id @default(uuid()) @db.Uuid
+  tenantId   String            @map("tenant_id") @db.Uuid
+  ticketId   String            @map("ticket_id") @db.Uuid
+  authorId   String            @map("author_id") @db.Uuid
+  body       String
+  visibility CommentVisibility @default(PUBLIC)
+  createdAt  DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt  DateTime          @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  ticket Ticket @relation(fields: [ticketId, tenantId], references: [id, tenantId], onDelete: Restrict, map: "fk_ticket_comments_ticket_tenant")
+  author User   @relation(fields: [authorId, tenantId], references: [id, tenantId], onDelete: Restrict, map: "fk_ticket_comments_author_tenant")
+
+  @@index([tenantId, ticketId, visibility, createdAt], map: "idx_ticket_comments_tenant_ticket_vis_created")
+  @@map("ticket_comments")
+}
+
+model TicketHistory {
+  id        String   @id @default(uuid()) @db.Uuid
+  tenantId  String   @map("tenant_id") @db.Uuid
+  ticketId  String   @map("ticket_id") @db.Uuid
+  actorId   String   @map("actor_id") @db.Uuid
+  field     String   @db.VarChar(64)
+  oldValue  String?  @map("old_value")
+  newValue  String?  @map("new_value")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  ticket Ticket @relation(fields: [ticketId, tenantId], references: [id, tenantId], onDelete: Restrict, map: "fk_ticket_history_ticket_tenant")
+  actor  User   @relation(fields: [actorId, tenantId], references: [id, tenantId], onDelete: Restrict, map: "fk_ticket_history_actor_tenant")
+
+  @@index([tenantId, ticketId, createdAt], map: "idx_ticket_history_tenant_ticket_created")
+  @@map("ticket_history")
+}
+
+model TimeEntry {
+  id               String                  @id @default(uuid()) @db.Uuid
+  tenantId         String                  @map("tenant_id") @db.Uuid
+  clientId         String                  @map("client_id") @db.Uuid
+  ticketId         String                  @map("ticket_id") @db.Uuid
+  technicianId     String                  @map("technician_id") @db.Uuid
+  contractId       String?                 @map("contract_id") @db.Uuid
+  workDate         DateTime                @map("work_date") @db.Date
+  durationMinutes  Int                     @map("duration_minutes")
+  description      String
+  billable         Boolean                 @default(true)
+  contractEligible Boolean                 @default(true) @map("contract_eligible")
+  approvalStatus   TimeEntryApprovalStatus @default(AUTO_APPROVED) @map("approval_status")
+  createdAt        DateTime                @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime                @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant     Tenant           @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  client     Client           @relation(fields: [clientId, tenantId], references: [id, tenantId], onDelete: Restrict, map: "fk_time_entries_client_tenant")
+  ticket     Ticket           @relation(fields: [ticketId, tenantId, clientId], references: [id, tenantId, clientId], onDelete: Restrict, map: "fk_time_entries_ticket_tenant_client")
+  technician User             @relation(fields: [technicianId, tenantId], references: [id, tenantId], onDelete: Restrict, map: "fk_time_entries_tech_tenant")
+  contract   ServiceContract? @relation(fields: [contractId, tenantId, clientId], references: [id, tenantId, clientId], onDelete: Restrict, map: "fk_time_entries_contract_tenant_client")
+
+  @@index([tenantId, clientId, workDate], map: "idx_time_entries_tenant_client_date")
+  @@index([tenantId, ticketId, workDate], map: "idx_time_entries_tenant_ticket_date")
+  @@index([tenantId, technicianId, workDate], map: "idx_time_entries_tenant_tech_date")
+  @@index([tenantId, contractId, workDate, contractEligible], map: "idx_time_entries_tenant_contract_date_elig")
+  @@map("time_entries")
+}
+
+model SlaPolicy {
+  id                String         @id @default(uuid()) @db.Uuid
+  tenantId          String         @map("tenant_id") @db.Uuid
+  priority          TicketPriority
+  responseMinutes   Int            @map("response_minutes")
+  resolutionMinutes Int            @map("resolution_minutes")
+  atRiskPercent     Int            @default(80) @map("at_risk_percent")
+  createdAt         DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime       @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@unique([tenantId, priority], map: "uq_sla_policies_tenant_priority")
+  @@map("sla_policies")
+}
+
+model Asset {
+  id           String      @id @default(uuid()) @db.Uuid
+  tenantId     String      @map("tenant_id") @db.Uuid
+  clientId     String      @map("client_id") @db.Uuid
+  name         String      @db.VarChar(150)
+  assetType    String      @map("asset_type") @db.VarChar(80)
+  manufacturer String?     @db.VarChar(100)
+  model        String?     @db.VarChar(100)
+  serialNumber String?     @map("serial_number") @db.VarChar(120)
+  assignedUser String?     @map("assigned_user") @db.VarChar(120)
+  status       AssetStatus @default(ACTIVE)
+  notes        String?
+  createdAt    DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime    @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  client Client @relation(fields: [clientId, tenantId], references: [id, tenantId], onDelete: Restrict, map: "fk_assets_client_tenant")
+
+  @@unique([id, tenantId, clientId], map: "uq_assets_id_tenant_client")
+  @@index([tenantId, clientId, status], map: "idx_assets_tenant_client_status")
+  @@index([tenantId, serialNumber], map: "idx_assets_tenant_serial")
+  @@map("assets")
+}
+
+model Notification {
+  id         String           @id @default(uuid()) @db.Uuid
+  tenantId   String           @map("tenant_id") @db.Uuid
+  userId     String           @map("user_id") @db.Uuid
+  type       NotificationType
+  title      String           @db.VarChar(160)
+  message    String
+  entityType String?          @map("entity_type") @db.VarChar(50)
+  entityId   String?          @map("entity_id") @db.Uuid
+  dedupeKey  String?          @map("dedupe_key") @db.VarChar(120)
+  readAt     DateTime?        @map("read_at") @db.Timestamptz(6)
+  createdAt  DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  user   User   @relation(fields: [userId, tenantId], references: [id, tenantId], onDelete: Restrict, map: "fk_notifications_user_tenant")
+
+  @@unique([tenantId, userId, dedupeKey], map: "uq_notifications_tenant_user_dedupe")
+  @@index([tenantId, userId, readAt, createdAt], map: "idx_notifications_tenant_user_read_created")
+  @@map("notifications")
+}
+
+model AuditLog {
+  id         String   @id @default(uuid()) @db.Uuid
+  tenantId   String   @map("tenant_id") @db.Uuid
+  actorId    String?  @map("actor_id") @db.Uuid
+  action     String   @db.VarChar(80)
+  entityType String   @map("entity_type") @db.VarChar(50)
+  entityId   String   @map("entity_id") @db.Uuid
+  metadata   Json?
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  actor  User?  @relation(fields: [actorId, tenantId], references: [id, tenantId], onDelete: Restrict, map: "fk_audit_logs_actor_tenant")
+
+  @@index([tenantId, entityType, entityId, createdAt], map: "idx_audit_logs_tenant_entity_created")
+  @@index([tenantId, actorId, createdAt], map: "idx_audit_logs_tenant_actor_created")
+  @@index([tenantId, createdAt], map: "idx_audit_logs_tenant_created")
+  @@map("audit_logs")
+}
