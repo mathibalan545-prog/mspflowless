@@ -9,6 +9,7 @@ import {
 import { hashPassword, verifyPassword } from '../../src/server/lib/password.ts';
 import {
   canRoleExecuteTransition,
+  canTechnicianLogTime,
   isAllowedTicketTransition,
   type AuthContext,
 } from '../../src/server/lib/permissions.ts';
@@ -40,6 +41,17 @@ describe('MSPFlow Domain & Security Unit Tests', () => {
     expect(hash).not.toBe('StrongPass!2026');
     expect(await verifyPassword('StrongPass!2026', hash)).toBe(true);
     expect(await verifyPassword('WrongPass!2026', hash)).toBe(false);
+  });
+
+  it('restricts technician time logging to currently assigned tickets', () => {
+    const technicianId = 'tech-1';
+    const otherTechnicianId = 'tech-2';
+
+    expect(canTechnicianLogTime('TECHNICIAN', technicianId, technicianId)).toBe(true);
+    expect(canTechnicianLogTime('TECHNICIAN', technicianId, otherTechnicianId)).toBe(false);
+    expect(canTechnicianLogTime('TECHNICIAN', technicianId, null)).toBe(false);
+    expect(canTechnicianLogTime('MSP_OWNER', 'owner-1', otherTechnicianId)).toBe(true);
+    expect(canTechnicianLogTime('MANAGER', 'manager-1', null)).toBe(true);
   });
 
   it('enforces ticket status transitions and Owner/Manager-only reopen rules', () => {

@@ -1,4 +1,7 @@
+import 'dotenv/config';
 import { count } from 'drizzle-orm';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { db } from './index.ts';
 import {
   assets,
@@ -649,7 +652,8 @@ export async function seedDemoData(): Promise<void> {
 }
 
 // Allow direct execution: npx tsx src/db/seed.ts
-if (import.meta.url === `file://${process.argv[1]}`) {
+const invokedScript = process.argv[1] ? pathToFileURL(resolve(process.argv[1])).href : '';
+if (import.meta.url === invokedScript) {
   seedDemoData()
     .then(() => {
       console.log('MSPFlow demo seed completed.');

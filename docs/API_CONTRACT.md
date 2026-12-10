@@ -6,7 +6,7 @@
 - **Content-Type**: `application/json` (except `GET /api/v1/reports/export.csv`, returning `text/csv; charset=utf-8`).
 - **Authentication**:
   - Server-managed session cookie (`mspflow.sid`, `HttpOnly`, `SameSite=None; Secure; Partitioned` on HTTPS / `SameSite=Lax` on HTTP) stored in PostgreSQL `sessions` table.
-  - Optional SSO login via Firebase Google Workspace `idToken` exchanged for a server-managed session (`POST /api/v1/auth/firebase`), or `Authorization: Bearer <firebaseIdToken>`.
+  - Optional SSO login via Firebase Google Workspace `idToken` exchanged for a server-managed session (`POST /api/v1/auth/firebase`). Email-based account linking requires Firebase `email_verified === true`; direct Bearer authentication requires an already-linked Firebase UID.
   - Session invalidation: modifying a user's `role`, `status`, or `password` increments `users.session_version`, immediately invalidating active sessions.
 - **CSRF Protection**:
   - Required on all authenticated state-changing endpoints (`POST`, `PATCH`, `PUT`, `DELETE`) except `POST /api/v1/auth/login` and `POST /api/v1/auth/firebase`.
@@ -47,7 +47,7 @@
 ### Authentication (`/api/v1/auth`)
 - `GET /api/v1/auth/csrf` — Public. Issues CSRF token (`{ data: { csrfToken } }`).
 - `POST /api/v1/auth/login` — Public. Body `{ email, password, tenantSlug? }`. Returns `{ data: { user, tenant, csrfToken } }` and sets session cookie. `401` on invalid credentials, `403` if suspended/inactive, `409` if email exists across multiple tenants without `tenantSlug`.
-- `POST /api/v1/auth/firebase` — Public. Body `{ idToken, tenantSlug? }`. Verifies Firebase ID token and creates server session.
+- `POST /api/v1/auth/firebase` — Public. Body `{ idToken, tenantSlug? }`. Requires a verified Firebase email; resolves exact linked UID first, otherwise links only one unclaimed MSPFlow account with the same verified email. Returns `409 TENANT_SELECTION_REQUIRED` when more than one tenant account matches.
 - `POST /api/v1/auth/logout` — Authenticated + CSRF. Destroys session in PostgreSQL and clears cookie.
 - `GET /api/v1/auth/me` — Authenticated. Returns `{ data: { user, tenant, csrfToken } }`.
 
@@ -76,9 +76,9 @@
 - `GET /api/v1/tickets/:ticketId/comments` — Authenticated. Client portal roles receive `PUBLIC` comments only.
 - `POST /api/v1/tickets/:ticketId/comments` — Authenticated. CSRF. Body: `{ body, visibility }`. `403` if client user attempts `INTERNAL`. First `PUBLIC` MSP staff comment stamps `tickets.firstRespondedAt`.
 - `GET /api/v1/tickets/:ticketId/history` — Authenticated. Append-only field transition history.
-- `GET /api/v1/tickets/:ticketId/time-entries` — Roles: `MSP_OWNER`, `MANAGER`, `TECHNICIAN` (`403` for clients).
-- `POST /api/v1/tickets/:ticketId/time-entries` — Roles: `MSP_OWNER`, `MANAGER`, `TECHNICIAN`. CSRF. Body: `{ workDate, durationMinutes (1..1440), description, billable, contractEligible }`. `AUTO_APPROVED` on creation; links matching active contract and fires deduplicated `CONTRACT_THRESHOLD_REACHED` alerts.
-- `GET /api/v1/time-entries` — Roles: `MSP_OWNER`, `MANAGER`, `TECHNICIAN` (technicians scoped to own entries unless querying specific ticket).
+- `GET /api/v1/tickets/:ticketId/time-entries` — Roles: `MSP_OWNER`, `MANAGER`, `TECHNICIAN` (`403` for clients). A technician must be the ticket's current assignee and sees only their own entries; otherwise the endpoint returns `404`.
+- `POST /api/v1/tickets/:ticketId/time-entries` — Roles: `MSP_OWNER`, `MANAGER`, `TECHNICIAN`. CSRF. Body: `{ workDate, durationMinutes (1..1440), description, billable, contractEligible }`. A technician may log only on a ticket currently assigned to them (`403` otherwise). `AUTO_APPROVED` on creation; links matching active contract and fires deduplicated `CONTRACT_THRESHOLD_REACHED` alerts.
+- `GET /api/v1/time-entries` — Roles: `MSP_OWNER`, `MANAGER`, `TECHNICIAN` (technicians are always scoped to their own entries, including when filtering by `ticketId`; ticket-specific reads additionally require current assignment).
 - `PATCH /api/v1/time-entries/:id` — Roles: `MSP_OWNER`, `MANAGER`, `TECHNICIAN` (own entries only). CSRF. `409` if ticket is `CLOSED`.
 
 ### Contracts (`/api/v1/contracts`)

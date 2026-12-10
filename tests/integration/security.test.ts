@@ -178,6 +178,105 @@ describe.runIf(HAS_LIVE)('MSPFlow Live API Security & Workflow Integration Tests
     expect((await requester.request('GET', '/api/v1/contracts')).status).toBe(403);
   });
 
+  it('enforces same-tenant client boundaries, requester ticket scope, and manager limits', async () => {
+    const owner = new HttpSessionClient(baseUrl);
+    expect((await owner.login('owner@techcare.example', DEMO_PASSWORD, 'techcare-solutions')).status).toBe(200);
+
+    const abcClients = await owner.request<{ data: Array<{ id: string; name: string }> }>(
+      'GET',
+      '/api/v1/clients?search=ABC',
+    );
+    const northwindClients = await owner.request<{ data: Array<{ id: string; name: string }> }>(
+      'GET',
+      '/api/v1/clients?search=Northwind',
+    );
+    const abcClientId = abcClients.data.data[0]!.id;
+    const northwindClientId = northwindClients.data.data[0]!.id;
+
+    const [abcTickets, abcAssets, abcContracts] = await Promise.all([
+      owner.request<{ data: Array<{ id: string }> }>('GET', `/api/v1/tickets?clientId=${abcClientId}`),
+      owner.request<{ data: Array<{ id: string; clientId: string }> }>('GET', `/api/v1/assets?clientId=${abcClientId}`),
+      owner.request<{ data: Array<{ id: string; clientId: string }> }>('GET', `/api/v1/contracts?clientId=${abcClientId}`),
+    ]);
+    const foreignTicketId = abcTickets.data.data[0]!.id;
+    const foreignAssetId = abcAssets.data.data[0]!.id;
+    const foreignContractId = abcContracts.data.data[0]!.id;
+
+    const northwindAdmin = new HttpSessionClient(baseUrl);
+    const northwindLogin = await northwindAdmin.login(
+      'dana.admin@northwind.example',
+      DEMO_PASSWORD,
+      'techcare-solutions',
+    );
+    expect(northwindLogin.status).toBe(200);
+    expect(northwindLogin.data.data.user.clientId).toBe(northwindClientId);
+
+    // Same MSP tenant, different client: IDs must still be hidden as 404.
+    expect((await northwindAdmin.request('GET', `/api/v1/clients/${abcClientId}`)).status).toBe(404);
+    expect((await northwindAdmin.request('GET', `/api/v1/tickets/${foreignTicketId}`)).status).toBe(404);
+    expect((await northwindAdmin.request('GET', `/api/v1/assets/${foreignAssetId}`)).status).toBe(404);
+    expect((await northwindAdmin.request('GET', `/api/v1/contracts/${foreignContractId}`)).status).toBe(404);
+    expect(
+      (
+        await northwindAdmin.request('POST', '/api/v1/tickets', {
+          clientId: abcClientId,
+          subject: 'Cross-client creation must fail',
+          description: 'Security test',
+          category: 'OTHER',
+          priority: 'LOW',
+        })
+      ).status,
+    ).toBe(403);
+
+    const sam = new HttpSessionClient(baseUrl);
+    const samLogin = await sam.login('sam.user@abctech.example', DEMO_PASSWORD, 'techcare-solutions');
+    expect(samLogin.status).toBe(200);
+    const morgan = new HttpSessionClient(baseUrl);
+    const morganLogin = await morgan.login('morgan.admin@abctech.example', DEMO_PASSWORD, 'techcare-solutions');
+    expect(morganLogin.status).toBe(200);
+
+    const samTicket = await owner.request<{ data: { id: string } }>('POST', '/api/v1/tickets', {
+      clientId: abcClientId,
+      requesterUserId: samLogin.data.data.user.id,
+      subject: 'Requester scoping own ticket',
+      description: 'Created for requester isolation verification',
+      category: 'OTHER',
+      priority: 'LOW',
+    });
+    const morganTicket = await owner.request<{ data: { id: string } }>('POST', '/api/v1/tickets', {
+      clientId: abcClientId,
+      requesterUserId: morganLogin.data.data.user.id,
+      subject: 'Requester scoping other ticket',
+      description: 'Created for requester isolation verification',
+      category: 'OTHER',
+      priority: 'LOW',
+    });
+    expect(samTicket.status).toBe(201);
+    expect(morganTicket.status).toBe(201);
+
+    const samTickets = await sam.request<{ data: Array<{ id: string }> }>('GET', '/api/v1/tickets');
+    expect(samTickets.status).toBe(200);
+    expect(samTickets.data.data.some((ticket) => ticket.id === samTicket.data.data.id)).toBe(true);
+    expect(samTickets.data.data.some((ticket) => ticket.id === morganTicket.data.data.id)).toBe(false);
+    expect((await sam.request('GET', `/api/v1/tickets/${morganTicket.data.data.id}`)).status).toBe(404);
+
+    const manager = new HttpSessionClient(baseUrl);
+    expect((await manager.login('manager@techcare.example', DEMO_PASSWORD, 'techcare-solutions')).status).toBe(200);
+    expect((await manager.request('GET', '/api/v1/users')).status).toBe(200);
+    expect((await manager.request('GET', '/api/v1/users?role=CLIENT_ADMIN')).status).toBe(403);
+    expect(
+      (
+        await manager.request('POST', '/api/v1/users', {
+          name: 'Manager Must Not Create Users',
+          email: `manager.blocked.${Date.now()}@techcare.example`,
+          password: 'TemporaryPassword!2026',
+          role: 'TECHNICIAN',
+        })
+      ).status,
+    ).toBe(403);
+    expect((await manager.request('PUT', '/api/v1/sla-policies', { policies: [] })).status).toBe(403);
+  });
+
   it('enforces technician vs owner/manager workflow permissions, contract active uniqueness, and session invalidation', async () => {
     const owner = new HttpSessionClient(baseUrl);
     await owner.login('owner@techcare.example', DEMO_PASSWORD, 'techcare-solutions');
@@ -225,6 +324,66 @@ describe.runIf(HAS_LIVE)('MSPFlow Live API Security & Workflow Integration Tests
     expect(
       (await owner.request('POST', `/api/v1/tickets/${ticketId}/assign`, { assigneeId: techId })).status,
     ).toBe(200);
+
+    // Time-entry writes and ticket-specific reads are restricted to the current assignee.
+    const workDate = new Date().toISOString().slice(0, 10);
+    const ownerEntry = await owner.request(
+      'POST',
+      `/api/v1/tickets/${ticketId}/time-entries`,
+      {
+        workDate,
+        durationMinutes: 10,
+        description: 'Owner-side security test entry',
+        billable: true,
+        contractEligible: true,
+      },
+    );
+    expect(ownerEntry.status).toBe(201);
+
+    const techEntry = await tech.request(
+      'POST',
+      `/api/v1/tickets/${ticketId}/time-entries`,
+      {
+        workDate,
+        durationMinutes: 15,
+        description: 'Assigned technician security test entry',
+        billable: true,
+        contractEligible: true,
+      },
+    );
+    expect(techEntry.status).toBe(201);
+
+    const technicianView = await tech.request<{
+      data: Array<{ technicianId: string }>;
+    }>('GET', `/api/v1/tickets/${ticketId}/time-entries`);
+    expect(technicianView.status).toBe(200);
+    expect(technicianView.data.data.length).toBe(1);
+    expect(technicianView.data.data[0]!.technicianId).toBe(techId);
+
+    const unassignedTicket = await owner.request<{ data: { id: string } }>('POST', '/api/v1/tickets', {
+      clientId: abcId,
+      subject: 'Unassigned ticket must reject technician time',
+      description: 'Security integration test',
+      category: 'NETWORK',
+      priority: 'LOW',
+    });
+    expect(unassignedTicket.status).toBe(201);
+    expect(
+      (
+        await tech.request('POST', `/api/v1/tickets/${unassignedTicket.data.data.id}/time-entries`, {
+          workDate,
+          durationMinutes: 5,
+          description: 'Must be rejected',
+          billable: true,
+          contractEligible: true,
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await tech.request('GET', `/api/v1/tickets/${unassignedTicket.data.data.id}/time-entries`)
+      ).status,
+    ).toBe(404);
 
     // Tech cannot resolve without resolutionSummary (422)
     expect(

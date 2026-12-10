@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
-import { and, eq, gt, sql } from 'drizzle-orm';
+import { and, eq, gt } from 'drizzle-orm';
 import { db } from '../../db/index.ts';
 import { sessions, tenants, users } from '../../db/schema.ts';
 import { unauthorized } from '../lib/errors.ts';
@@ -157,9 +157,11 @@ export async function authenticate(req: Request, _res: Response, next: NextFunct
         return next(unauthorized('Missing bearer token'));
       }
       const decoded = await adminAuth.verifyIdToken(token);
-      const emailLower = (decoded.email ?? '').trim().toLowerCase();
+      if (decoded.email_verified !== true) {
+        return next(unauthorized('A verified Google email address is required'));
+      }
 
-      const [row] = await db
+      const rows = await db
         .select({
           userId: users.id,
           tenantId: users.tenantId,
@@ -176,16 +178,17 @@ export async function authenticate(req: Request, _res: Response, next: NextFunct
         })
         .from(users)
         .innerJoin(tenants, eq(users.tenantId, tenants.id))
-        .where(
-          emailLower
-            ? sql`(${users.firebaseUid} = ${decoded.uid} OR LOWER(${users.email}) = ${emailLower})`
-            : eq(users.firebaseUid, decoded.uid),
-        )
-        .limit(1);
+        .where(eq(users.firebaseUid, decoded.uid))
+        .limit(2);
 
-      if (!row || row.userStatus !== 'ACTIVE' || row.tenantStatus !== 'ACTIVE') {
-        return next(unauthorized('No active MSPFlow account linked to this credential'));
+      if (
+        rows.length !== 1 ||
+        rows[0]!.userStatus !== 'ACTIVE' ||
+        rows[0]!.tenantStatus !== 'ACTIVE'
+      ) {
+        return next(unauthorized('No unique active MSPFlow account is linked to this credential'));
       }
+      const row = rows[0]!;
 
       req.auth = {
         userId: row.userId,

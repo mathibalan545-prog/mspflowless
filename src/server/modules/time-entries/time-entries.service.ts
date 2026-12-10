@@ -3,7 +3,7 @@ import { db } from '../../../db/index.ts';
 import { clients, serviceContracts, tickets, timeEntries, users } from '../../../db/schema.ts';
 import { conflict, forbidden, notFound } from '../../lib/errors.ts';
 import { buildPaginationMeta } from '../../lib/pagination.ts';
-import { isOwnerOrManager, type AuthContext } from '../../lib/permissions.ts';
+import { canTechnicianLogTime, isOwnerOrManager, type AuthContext } from '../../lib/permissions.ts';
 import { recordAuditEvent, type DbTx } from '../audit/audit.service.ts';
 import { checkAndNotifyContractThreshold } from '../contracts/contracts.service.ts';
 import { assertTicketAccess } from '../tickets/tickets.service.ts';
@@ -53,8 +53,18 @@ export async function listTimeEntries(
 ) {
   const conditions: SQL[] = [eq(timeEntries.tenantId, auth.tenantId)];
 
-  if (query.ticketId) conditions.push(eq(timeEntries.ticketId, query.ticketId));
-  if (auth.role === 'TECHNICIAN' && !query.ticketId) {
+  if (query.ticketId) {
+    const ticket = await assertTicketAccess(db, auth, query.ticketId);
+    if (!canTechnicianLogTime(auth.role, auth.userId, ticket.assigneeId)) {
+      // Use 404 so an unassigned technician cannot use this endpoint to probe ticket IDs.
+      throw notFound('Ticket not found');
+    }
+    conditions.push(eq(timeEntries.ticketId, query.ticketId));
+  }
+
+  // A technician may only inspect entries they personally recorded, including
+  // when a ticketId filter is supplied. Owners/managers may filter by any technician.
+  if (auth.role === 'TECHNICIAN') {
     conditions.push(eq(timeEntries.technicianId, auth.userId));
   } else if (query.technicianId) {
     conditions.push(eq(timeEntries.technicianId, query.technicianId));
@@ -142,6 +152,9 @@ export async function createTimeEntry(
 ) {
   const created = await db.transaction(async (tx) => {
     const ticket = await assertTicketAccess(tx, auth, ticketId);
+    if (!canTechnicianLogTime(auth.role, auth.userId, ticket.assigneeId)) {
+      throw forbidden('Technicians can only log time on tickets assigned to them');
+    }
     if (ticket.status === 'CLOSED') {
       throw conflict('TICKET_CLOSED', 'Cannot log time on a closed ticket');
     }

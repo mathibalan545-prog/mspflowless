@@ -80,3 +80,15 @@ export function canRoleExecuteTransition(
   }
   return { allowed: true };
 }
+
+/**
+ * Technicians may record work only against tickets currently assigned to them.
+ * Owners and managers are governed by the route-level role check instead.
+ */
+export function canTechnicianLogTime(
+  role: UserRole,
+  userId: string,
+  ticketAssigneeId: string | null,
+): boolean {
+  return role !== 'TECHNICIAN' || ticketAssigneeId === userId;
+}
