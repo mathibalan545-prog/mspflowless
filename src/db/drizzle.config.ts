@@ -18,11 +18,16 @@ export default defineConfig({
   out: './drizzle',
   dialect: 'postgresql',
   schemaFilter: ['public'],
+  migrations: {
+    table: '__drizzle_migrations',
+    schema: 'public',
+  },
   dbCredentials: {
     host: sqlHost,
     user,
     password,
     database: sqlDbName,
+    port: process.env['SQL_PORT'] ? Number(process.env['SQL_PORT']) : 5432,
     ssl: false,
   },
   verbose: true,

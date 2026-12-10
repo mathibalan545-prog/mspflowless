@@ -3,12 +3,14 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
+import { checkDatabaseConnection, closeDatabasePool } from './src/db/index.ts';
 import { createApp } from './src/server/app.ts';
 
 const PORT = Number(process.env['PORT'] ?? 3000);
 const isProduction = process.env['NODE_ENV'] === 'production';
 
 async function startServer() {
+  await checkDatabaseConnection();
   const app = createApp();
 
   if (!isProduction) {
@@ -30,9 +32,29 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`MSPFlow server listening on http://0.0.0.0:${PORT}`);
   });
+
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signal}; shutting down MSPFlow.`);
+    server.close((error) => {
+      if (error) {
+        console.error('HTTP server shutdown failed:', error);
+        process.exitCode = 1;
+      }
+      void closeDatabasePool().catch((poolError) => {
+        console.error('PostgreSQL pool shutdown failed:', poolError);
+        process.exitCode = 1;
+      });
+    });
+  };
+
+  process.once('SIGINT', () => shutdown('SIGINT'));
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
 }
 
 startServer().catch((err) => {

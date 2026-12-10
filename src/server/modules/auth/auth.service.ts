@@ -1,4 +1,4 @@
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../../../db/index.ts';
 import { sessions, tenants, users } from '../../../db/schema.ts';
 import { conflict, forbidden, unauthorized } from '../../lib/errors.ts';
@@ -99,43 +99,83 @@ export async function loginWithFirebase(input: { idToken: string; tenantSlug?: s
   const decoded = await adminAuth.verifyIdToken(input.idToken);
   const emailLower = (decoded.email ?? '').trim().toLowerCase();
 
-  const rows = await db
+  // MSPFlow links Google identities to existing accounts by email only when
+  // Firebase confirms that the email address has been verified.
+  if (decoded.email_verified !== true || !emailLower) {
+    throw unauthorized('A verified Google email address is required');
+  }
+
+  const tenantFilter = input.tenantSlug ? eq(tenants.slug, input.tenantSlug) : undefined;
+  // firebase_uid is globally unique in this schema, so resolve an existing link
+  // globally first. A tenantSlug cannot redirect a linked identity to another user.
+  const linkedRows = await db
     .select({ user: users, tenant: tenants })
     .from(users)
     .innerJoin(tenants, eq(users.tenantId, tenants.id))
-    .where(
-      input.tenantSlug
-        ? and(
-            emailLower
-              ? sql`(${users.firebaseUid} = ${decoded.uid} OR LOWER(${users.email}) = ${emailLower})`
-              : eq(users.firebaseUid, decoded.uid),
-            eq(tenants.slug, input.tenantSlug),
-          )
-        : emailLower
-          ? sql`(${users.firebaseUid} = ${decoded.uid} OR LOWER(${users.email}) = ${emailLower})`
-          : eq(users.firebaseUid, decoded.uid),
-    );
+    .where(eq(users.firebaseUid, decoded.uid))
+    .limit(2);
 
-  if (rows.length === 0) {
-    throw unauthorized('No MSPFlow account is linked to this Google account');
-  }
-  if (rows.length > 1) {
+  if (linkedRows.length > 1) {
     throw conflict(
       'TENANT_SELECTION_REQUIRED',
-      'Multiple organizations match this account; specify tenantSlug',
+      'This Google identity is linked to multiple organizations; specify tenantSlug',
     );
   }
 
-  const match = rows[0]!;
+  let match = linkedRows[0];
+  if (match && input.tenantSlug && match.tenant.slug !== input.tenantSlug) {
+    throw unauthorized('This Google identity is linked to a different MSPFlow organization');
+  }
+
+  // First-time linking is allowed only through an exact, verified email match.
+  // An existing Firebase UID is never silently replaced by a different identity.
+  if (!match) {
+    const emailRows = await db
+      .select({ user: users, tenant: tenants })
+      .from(users)
+      .innerJoin(tenants, eq(users.tenantId, tenants.id))
+      .where(
+        tenantFilter
+          ? and(sql`LOWER(${users.email}) = ${emailLower}`, tenantFilter)
+          : sql`LOWER(${users.email}) = ${emailLower}`,
+      )
+      .limit(3);
+
+    if (emailRows.length > 1) {
+      throw conflict(
+        'TENANT_SELECTION_REQUIRED',
+        'Multiple organizations match this Google account; specify tenantSlug',
+      );
+    }
+    match = emailRows[0];
+    if (!match || (match.user.firebaseUid && match.user.firebaseUid !== decoded.uid)) {
+      throw unauthorized('No MSPFlow account is linked to this Google account');
+    }
+  }
+
+  if (!match) {
+    throw unauthorized('No MSPFlow account is linked to this Google account');
+  }
   if (match.user.status !== 'ACTIVE' || match.tenant.status !== 'ACTIVE') {
     throw forbidden('Account or organization is inactive');
   }
 
   if (!match.user.firebaseUid) {
-    await db
+    const [linked] = await db
       .update(users)
       .set({ firebaseUid: decoded.uid, lastLoginAt: new Date(), updatedAt: new Date() })
-      .where(and(eq(users.id, match.user.id), eq(users.tenantId, match.tenant.id)));
+      .where(
+        and(
+          eq(users.id, match.user.id),
+          eq(users.tenantId, match.tenant.id),
+          isNull(users.firebaseUid),
+        ),
+      )
+      .returning({ id: users.id });
+
+    if (!linked) {
+      throw unauthorized('This MSPFlow account is already linked to another Google identity');
+    }
   } else {
     await db
       .update(users)

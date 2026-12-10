@@ -18,6 +18,7 @@
   - **Authoritative runtime schema & SQL migrations:** `src/db/schema.ts` + `drizzle/0000_wonderful_tempest.sql` + `drizzle/0001_constraints_and_triggers.sql`.
   - **Non-authoritative reference artifacts:** `docs/prisma/schema.prisma` and `docs/prisma/0001_constraints.sql` are preserved strictly as reference documentation if OpenCode later chooses to re-implement on a separate database under Prisma.
   - **Strict Rule:** Never run both Drizzle (`drizzle-kit push` / `drizzle-kit migrate`) and Prisma (`prisma migrate`) against the same PostgreSQL database.
+- **Migration Safety:** `npm run db:migrate` is guarded and must be used only on a fresh database or one with an established Drizzle migration history. Existing `drizzle-kit push` databases without a baseline must not be migrated automatically; see `README.md`.
 - **Decision Options for Joint Sign-Off:**
   - **Option A (Recommended for MVP continuity):** Formally approve **Drizzle ORM** (`src/db/schema.ts` + `drizzle/`) in Section 2 and switch from ad-hoc `drizzle-kit push` to sequential Drizzle SQL migrations (`drizzle/0000_*.sql`, `drizzle/0001_*.sql`) on a fresh or baselined database.
   - **Option B (If OpenCode mandates Prisma):** Keep this codebase as the verified functional reference, provision a **separate** PostgreSQL database for the Prisma repo, run `prisma migrate` + `docs/prisma/0001_constraints.sql` there, and port the `src/server/modules/*` queries from Drizzle to Prisma Client.
@@ -140,7 +141,7 @@ These rules must be consistent across frontend, backend, tests, and documentatio
 2. A client belongs to one tenant.
 3. A ticket belongs to one tenant and one client within that tenant.
 4. A ticket assignee must be an active MSP staff member (`MSP_OWNER`, `MANAGER`, `TECHNICIAN`) of the same tenant.
-5. A time entry must belong to a ticket and an authorised MSP staff technician in the same tenant, bounded to `1..1440` minutes.
+5. A time entry must belong to a ticket and an authorised MSP staff technician in the same tenant, bounded to `1..1440` minutes. `TECHNICIAN` users may create time entries only on tickets currently assigned to them and may view only their own entries; `MSP_OWNER` and `MANAGER` may inspect tenant-wide entries.
 6. Client portal users may only access their own client's permitted records (`CLIENT_ADMIN`: all client tickets + read-only assets/contracts; `CLIENT_REQUESTER`: own created/requested tickets only).
 7. Internal notes (`INTERNAL`) are never returned to client portal users.
 8. Ticket status values are `NEW`, `OPEN`, `IN_PROGRESS`, `PENDING_CLIENT`, `PENDING_THIRD_PARTY`, `RESOLVED`, and `CLOSED`. Only `MSP_OWNER` and `MANAGER` can reopen tickets.
