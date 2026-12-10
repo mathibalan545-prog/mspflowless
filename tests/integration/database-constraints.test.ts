@@ -28,7 +28,14 @@ describe.runIf(ENABLED)('PostgreSQL append-only triggers', () => {
   });
 
   async function expectAppendOnlyFailure(query: string): Promise<void> {
-    await expect(client.query(query)).rejects.toThrow(/append-only/i);
+    // Keep the database unchanged even when the trigger is missing and the
+    // mutation unexpectedly succeeds.
+    await client.query('BEGIN');
+    try {
+      await expect(client.query(query)).rejects.toThrow(/append-only/i);
+    } finally {
+      await client.query('ROLLBACK');
+    }
   }
 
   it('rejects UPDATE and DELETE on audit_logs', async () => {
