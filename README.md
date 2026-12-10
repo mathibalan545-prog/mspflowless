@@ -102,7 +102,7 @@ To run the direct PostgreSQL append-only-trigger tests, set `DB_CONSTRAINT_TESTS
 npm run test:db
 ```
 
-The DB test wraps its probe rows in transactions and rolls them back. Do not run test suites against production data.
+The DB trigger tests need at least one existing row in each append-only table. Each attempted UPDATE or DELETE runs in its own transaction and is rolled back, including when a missing trigger unexpectedly allows the statement. Run these checks only against a dedicated non-production database.
 
 ## Demo accounts
 
